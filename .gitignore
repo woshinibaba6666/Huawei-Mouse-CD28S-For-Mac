@@ -1,0 +1,16 @@
+# Rust build output
+/target/
+
+# Packaged app and disk image
+/dist/
+
+# Generated icon intermediates (AppIcon.icns is committed)
+/assets/AppIcon.iconset/
+
+# macOS
+.DS_Store
+
+# Editors
+.idea/
+.vscode/
+*.swp
