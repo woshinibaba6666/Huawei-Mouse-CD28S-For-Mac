@@ -12,8 +12,6 @@ A small native macOS utility for the HUAWEI Mouse CD28 / CD28S. It configures DP
 - **Polling rate:** 125 / 250 / 500 / 1000 / 2000 / 4000 / 8000 Hz. 8000 Hz is wired-only; on NearLink it is written as 4000 Hz. The rate is stored per device profile and shared by all four DPI stages.
 - **Phantom event guard:** an optional root daemon (`--seize-daemon`) exclusively opens the NearLink receiver's composite HID interface (Usage Page 1 / Usage 6), preventing the periodic consumer reports from waking the display.
 - **Live updates:** the UI checks for changes every 2 s. While holding the interface, the guard queries the mouse profile itself, so polling never releases exclusive access.
-- **UI:** dark, compact window (580×180); English, Simplified Chinese, Traditional Chinese, Japanese, and Korean, selected from the system language. Closing the window quits the app.
-
 ## Requirements
 
 - macOS 13 or later
@@ -28,7 +26,7 @@ A small native macOS utility for the HUAWEI Mouse CD28 / CD28S. It configures DP
 3. Open the app, then grant **Input Monitoring** in **System Settings → Privacy & Security → Input Monitoring**: add `Huawei Mouse CD28S.app`, enable it, and relaunch the app.
 4. Click **Prevent Phantom Events** and enter the administrator password.
 
-The app is ad-hoc signed. Rebuilding changes its cdhash, so the Input Monitoring entry must be removed and re-added after each rebuild. After a reboot, enable the guard again; it does not install a launch daemon.
+The app is ad-hoc signed. Rebuilding changes its cdhash, so the Input Monitoring entry must be removed and re-added after each rebuild.
 
 ## Build
 
@@ -45,4 +43,3 @@ Requires Xcode command line tools and a recent stable Rust toolchain installed w
 
 1. Tested only on a MacBook Pro with M1 Pro running macOS 15.3.1. Other devices and OS versions have not been tested.
 2. If it does not work or you find bugs, you are welcome to fork this repository and modify it (you may also use AI).
-3. License: MITNC-1.1 (MIT + No Capture). See [LICENSE](LICENSE).

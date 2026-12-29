@@ -37,6 +37,8 @@ const RATE_OPTIONS: [(u32, &str); 7] = [
 ];
 
 const SEIZE_SOCKET: &str = "/var/run/huawei-mouse-seize.sock";
+const GUARD_LABEL: &str = "com.local.huawei-mouse.guard";
+const GUARD_PLIST_PATH: &str = "/Library/LaunchDaemons/com.local.huawei-mouse.guard.plist";
 
 // ── Localization: system preferred language / per-app override, English by default ─────────────
 
@@ -349,6 +351,47 @@ fn hm_error_string(lang: Lang, rc: c_int) -> String {
     tr.disconnected(reason)
 }
 
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// LaunchDaemon that starts this executable in --seize-daemon mode at boot.
+fn launch_daemon_plist(executable: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{GUARD_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{}</string>
+        <string>--seize-daemon</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/var/log/huawei-mouse-seize.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/huawei-mouse-seize.log</string>
+</dict>
+</plist>
+"#,
+        xml_escape(executable)
+    )
+}
+
 fn normalize_dpi(dpi: i64) -> u32 {
     let clamped = dpi.clamp(100, 30000);
     let rounded = ((clamped + 25) / 50) * 50;
@@ -423,7 +466,7 @@ struct SeizeProbe {
     seized: bool,
     devices: u32,
     dirty: u64,
-    /// The current daemon supports its own mouse profile polling (STATUS includes poll=2).
+    /// The current daemon supports its own mouse profile polling (STATUS includes poll=3).
     has_poll: bool,
 }
 
@@ -449,7 +492,7 @@ fn probe_seize_status() -> SeizeProbe {
         } else if let Some(v) = part.strip_prefix("dirty=") {
             probe.dirty = v.parse::<u64>().unwrap_or(0);
         } else if let Some(v) = part.strip_prefix("poll=") {
-            probe.has_poll = v.parse::<u32>().unwrap_or(0) >= 2;
+            probe.has_poll = v.parse::<u32>().unwrap_or(0) >= 3;
         }
     }
     probe
@@ -820,38 +863,48 @@ impl MouseApp {
     }
 
     fn spawn_enable_protection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Seizing the HID interface requires root. We no longer launch a separate helper; instead we re-execute
-        // this app with --seize-daemon as a root daemon: it is the same executable as the GUI
-        // (same code identity), so TCC's Input Monitoring grant still applies to this app
-        // and no separate authorization for /usr/local/libexec/huawei-mouse-seize is needed.
+        // Seizing the HID interface requires root. Install a LaunchDaemon that runs this
+        // executable with --seize-daemon as root at boot. The same executable (same code
+        // identity) keeps the app's Input Monitoring grant, and the guard persists across
+        // reboots until it is switched off.
         let exe = std::env::current_exe()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "/Applications/Huawei Mouse CD28S.app/Contents/MacOS/huawei-mouse-app".to_string());
-        let shell_exe = format!("'{}'", exe.replace('\'', "'\\''"));
-        let as_exe = shell_exe.replace('\\', "\\\\").replace('"', "\\\"");
+        let plist_xml = launch_daemon_plist(&exe);
+        let plist_tmp = format!("/tmp/huawei-mouse-guard.{}.plist", std::process::id());
+        let shell_tmp = format!("'{}'", plist_tmp.replace('\'', "'\\''"));
+        let as_tmp = shell_tmp.replace('\\', "\\\\").replace('"', "\\\"");
         let lang = self.lang;
-        // Before starting, clean up stale instances: the LaunchDaemon, any previously installed helper,
-        // and an earlier root process started with --seize-daemon (via the pid file).
+        // Replace any existing guard job, remove the obsolete helper and its launchd job,
+        // then install and bootstrap the new LaunchDaemon.
         let script = format!(
-            r#"do shell script "/bin/launchctl bootout system/com.local.huawei-mouse-seize 2>/dev/null; /usr/bin/pgrep -f '^/usr/local/libexec/huawei-mouse-seize' | /usr/bin/xargs -n 1 /bin/kill -9 2>/dev/null; if [ -f /var/run/huawei-mouse-seize.pid ]; then /bin/kill -9 $(/bin/cat /var/run/huawei-mouse-seize.pid) 2>/dev/null; /bin/rm -f /var/run/huawei-mouse-seize.pid; fi; /bin/sleep 0.3; {as_exe} --seize-daemon >> /var/log/huawei-mouse-seize.log 2>&1 < /dev/null & sleep 1; echo started" with administrator privileges"#
+            r#"do shell script "/bin/launchctl bootout system/{label} 2>/dev/null; /bin/launchctl bootout system/com.local.huawei-mouse-seize 2>/dev/null; /usr/bin/pgrep -f '^/usr/local/libexec/huawei-mouse-seize' | /usr/bin/xargs -n 1 /bin/kill -9 2>/dev/null; if [ -f /var/run/huawei-mouse-seize.pid ]; then /bin/kill -9 $(/bin/cat /var/run/huawei-mouse-seize.pid) 2>/dev/null; /bin/rm -f /var/run/huawei-mouse-seize.pid; fi; /bin/rm -f /Library/LaunchDaemons/com.local.huawei-mouse-seize.plist; /bin/sleep 0.3; /usr/bin/install -o root -g wheel -m 644 {tmp} {plist} || exit 1; /bin/launchctl bootstrap system {plist} || exit 1; /bin/sleep 1; echo started" with administrator privileges"#,
+            label = GUARD_LABEL,
+            tmp = as_tmp,
+            plist = GUARD_PLIST_PATH
         );
         let task = cx.spawn_in(window, async move |this, cx| {
             let (action, seize, status): (Result<(), String>, bool, Result<HmStatus, String>) = cx
                 .background_spawn(async move {
-                    let action: Result<(), String> = match Command::new("/usr/bin/osascript").arg("-e").arg(script).output() {
-                        Ok(out) if out.status.success() => Ok(()),
-                        Ok(out) => {
-                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                            let text = if !stderr.is_empty() { stderr } else { stdout };
-                            if text.contains("-128") || text.to_lowercase().contains("cancel") {
-                                Err("cancel".to_string())
-                            } else {
-                                Err(lang.tr().disconnected(lang.tr().reason_auth_failed))
+                    let action: Result<(), String> = if std::fs::write(&plist_tmp, &plist_xml).is_err() {
+                        Err(lang.tr().disconnected(lang.tr().reason_auth_unavailable))
+                    } else {
+                        match Command::new("/usr/bin/osascript").arg("-e").arg(script).output() {
+                            Ok(out) if out.status.success() => Ok(()),
+                            Ok(out) => {
+                                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                                let text = if !stderr.is_empty() { stderr } else { stdout };
+                                if text.contains("-128") || text.to_lowercase().contains("cancel") {
+                                    Err("cancel".to_string())
+                                } else {
+                                    Err(lang.tr().disconnected(lang.tr().reason_auth_failed))
+                                }
                             }
+                            Err(_) => Err(lang.tr().disconnected(lang.tr().reason_auth_unavailable)),
                         }
-                        Err(_) => Err(lang.tr().disconnected(lang.tr().reason_auth_unavailable)),
                     };
+                    let _ = std::fs::remove_file(&plist_tmp);
                     let seize = query_seize_status();
                     let status = with_hid_access(|| read_status(lang));
                     (action, seize, status)
@@ -887,7 +940,8 @@ impl MouseApp {
     }
 
     fn spawn_disable_protection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Prefer a socket QUIT: the root daemon exits and releases the HID seizure without an admin password.
+        // Prefer a socket QUIT: the root daemon removes its LaunchDaemon plist, exits, and releases
+        // the HID seizure without an admin password.
         // Legacy daemons lack QUIT; if the daemon is still running after QUIT, fall back to admin-authorized cleanup by pid/path.
         let lang = self.lang;
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -896,7 +950,11 @@ impl MouseApp {
                     let _ = seize_command("QUIT");
                     std::thread::sleep(Duration::from_millis(200));
                     if query_seize_status() {
-                        let script = r#"do shell script "/bin/launchctl bootout system/com.local.huawei-mouse-seize 2>/dev/null; /usr/bin/pgrep -f '^/usr/local/libexec/huawei-mouse-seize' | /usr/bin/xargs -n 1 /bin/kill -9 2>/dev/null; if [ -f /var/run/huawei-mouse-seize.pid ]; then /bin/kill -9 $(/bin/cat /var/run/huawei-mouse-seize.pid) 2>/dev/null; /bin/rm -f /var/run/huawei-mouse-seize.pid; fi; echo stopped" with administrator privileges"#;
+                        let script = format!(
+                            r#"do shell script "/bin/launchctl bootout system/{label} 2>/dev/null; /bin/rm -f {plist}; /bin/launchctl bootout system/com.local.huawei-mouse-seize 2>/dev/null; /usr/bin/pgrep -f '^/usr/local/libexec/huawei-mouse-seize' | /usr/bin/xargs -n 1 /bin/kill -9 2>/dev/null; if [ -f /var/run/huawei-mouse-seize.pid ]; then /bin/kill -9 $(/bin/cat /var/run/huawei-mouse-seize.pid) 2>/dev/null; /bin/rm -f /var/run/huawei-mouse-seize.pid; fi; echo stopped" with administrator privileges"#,
+                            label = GUARD_LABEL,
+                            plist = GUARD_PLIST_PATH
+                        );
                         let _ = Command::new("/usr/bin/osascript").arg("-e").arg(script).output();
                         std::thread::sleep(Duration::from_millis(250));
                     }

@@ -56,6 +56,10 @@
 #define PID_PATH "/var/run/huawei-mouse-seize.pid"
 #endif
 
+#ifndef GUARD_PLIST_PATH
+#define GUARD_PLIST_PATH "/Library/LaunchDaemons/com.local.huawei-mouse.guard.plist"
+#endif
+
 #define MAX_SLOTS 8
 #define REPORT_BUF_SIZE 64
 #define PAUSE_TIMEOUT_SECONDS 120
@@ -390,9 +394,11 @@ static void handle_socket_requests(int listen_fd) {
 
             char reply[128];
             if (strcasecmp(p, "QUIT") == 0) {
-                /* Disable the screen-wake guard: reply and exit immediately; the kernel closes
-                 * the HID handle and releases the seizure. */
+                /* Disable the screen-wake guard: remove the LaunchDaemon so it will not start at
+                 * boot again, reply and exit immediately; the kernel closes the HID handle and
+                 * releases the seizure. */
                 log_line("QUIT requested; exiting");
+                unlink(GUARD_PLIST_PATH);
                 (void)send(c, "OK QUIT\n", 8, 0);
                 close(c);
                 unlink(SOCK_PATH);
@@ -415,7 +421,7 @@ static void handle_socket_requests(int listen_fd) {
                 seize_all();
                 snprintf(reply, sizeof reply, "OK RESUME seized=%d\n", opened_count());
             } else if (strcasecmp(p, "STATUS") == 0) {
-                snprintf(reply, sizeof reply, "STATUS paused=%d seized=%d devices=%d dirty=%lu poll=2\n",
+                snprintf(reply, sizeof reply, "STATUS paused=%d seized=%d devices=%d dirty=%lu poll=3\n",
                          g_paused, opened_count(), device_count(), g_event_seq);
             } else {
                 snprintf(reply, sizeof reply, "ERR unknown command\n");
